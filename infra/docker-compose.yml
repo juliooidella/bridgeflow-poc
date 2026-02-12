@@ -1,0 +1,158 @@
+version: "3.9"
+
+services:
+  # ── MySQL 8 ─────────────────────────────────────────────
+  mysql:
+    image: mysql:8.0
+    container_name: bridgeflow-mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: bridgeflow
+      MYSQL_USER: bridgeflow
+      MYSQL_PASSWORD: bridgeflow
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bridgeflow-net
+
+  # ── Redis Alpine ────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: bridgeflow-redis
+    restart: always
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bridgeflow-net
+
+  # ── MinIO (S3 Compatible) ──────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: bridgeflow-minio
+    restart: always
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - bridgeflow-net
+
+  # ── Java Spring Boot Backend ───────────────────────────
+  backend:
+    build:
+      context: ../backend
+      dockerfile: Dockerfile
+    container_name: bridgeflow-backend
+    restart: always
+    ports:
+      - "8080:8080"
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:mysql://mysql:3306/bridgeflow?createDatabaseIfNotExist=true&useSSL=false&allowPublicKeyRetrieval=true
+      SPRING_DATASOURCE_USERNAME: bridgeflow
+      SPRING_DATASOURCE_PASSWORD: bridgeflow
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - bridgeflow-net
+
+  # ── Python Bridge (Redis listener -> Celery dispatch) ──
+  bridge:
+    build:
+      context: ../worker
+      dockerfile: Dockerfile
+    container_name: bridgeflow-bridge
+    restart: always
+    command: python bridge.py
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - bridgeflow-net
+
+  # ── Celery Worker ──────────────────────────────────────
+  celery-worker:
+    build:
+      context: ../worker
+      dockerfile: Dockerfile
+    container_name: bridgeflow-celery-worker
+    restart: always
+    command: celery -A tasks worker --loglevel=info --concurrency=2
+    environment:
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      MINIO_ENDPOINT: http://minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      CELERY_BROKER_URL: redis://redis:6379/1
+      CELERY_RESULT_BACKEND: redis://redis:6379/2
+    depends_on:
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    networks:
+      - bridgeflow-net
+
+  # ── React Frontend ─────────────────────────────────────
+  frontend:
+    build:
+      context: ../frontend
+      dockerfile: Dockerfile
+    container_name: bridgeflow-frontend
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+    networks:
+      - bridgeflow-net
+
+volumes:
+  mysql_data:
+  minio_data:
+
+networks:
+  bridgeflow-net:
+    driver: bridge
